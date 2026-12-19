@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Tag Arena — multiplayer tag</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+  :root { --bg:#0f1220; --card:#1a1f33; --line:#2c3350; --text:#e8ebf5; --muted:#8d94b0; --accent:#ff4d6d; --ok:#3ddc97; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; overflow:hidden; touch-action:none; }
+  .screen { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; padding:16px; z-index:10; }
+  .hidden { display:none !important; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:28px; width:100%; max-width:420px; box-shadow:0 20px 60px #0008; }
+  h1 { margin:0 0 4px; font-size:34px; letter-spacing:-1px; }
+  h1 span { color:var(--accent); }
+  h2 { margin:0 0 16px; font-size:20px; }
+  p.sub { margin:0 0 22px; color:var(--muted); }
+  label { display:block; font-size:13px; color:var(--muted); margin:14px 0 6px; }
+  input, select { width:100%; padding:12px 14px; border-radius:10px; border:1px solid var(--line); background:#0f1324; color:var(--text); font-size:16px; outline:none; }
+  input:focus, select:focus { border-color:var(--accent); }
+  button { cursor:pointer; border:0; border-radius:10px; padding:12px 16px; font-size:16px; font-weight:600; background:var(--accent); color:#fff; width:100%; margin-top:14px; }
+  button.secondary { background:#2a3150; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .row { display:flex; gap:10px; align-items:flex-end; }
+  .row > * { flex:1; }
+  .row button { flex:0 0 auto; width:auto; }
+  .divider { text-align:center; color:var(--muted); font-size:13px; margin:18px 0 4px; }
+  .err { color:#ff8fa3; font-size:14px; min-height:20px; margin-top:12px; }
+  .code { font-family:ui-monospace,Menlo,monospace; font-size:40px; letter-spacing:8px; text-align:center; background:#0f1324; border-radius:12px; padding:10px; margin-bottom:8px; }
+  ul.players { list-style:none; padding:0; margin:8px 0 0; max-height:260px; overflow:auto; }
+  ul.players li { display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:8px; background:#0f1324; margin-bottom:6px; }
+  .dot { width:16px; height:16px; border-radius:50%; flex:0 0 auto; }
+  .tag { font-size:11px; padding:2px 7px; border-radius:20px; background:#2a3150; color:var(--muted); margin-left:auto; }
+  .muted { color:var(--muted); font-size:14px; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; display:block; }
+  #hud { position:fixed; inset:0; pointer-events:none; z-index:5; }
+  #timer { position:absolute; top:12px; left:50%; transform:translateX(-50%); font-size:28px; font-weight:800; background:#0009; padding:4px 16px; border-radius:10px; font-variant-numeric:tabular-nums; }
+  #board { position:absolute; top:12px; right:12px; background:#0009; border-radius:10px; padding:8px 12px; font-size:14px; min-width:170px; }
+  #board div { display:flex; gap:8px; align-items:center; padding:2px 0; }
+  #board .t { margin-left:auto; font-variant-numeric:tabular-nums; color:var(--muted); }
+  #board .it { color:var(--accent); font-weight:700; }
+  #roomtag { position:absolute; top:12px; left:12px; background:#0009; border-radius:10px; padding:6px 12px; font-size:13px; color:var(--muted); }
+  #flash { position:absolute; top:22%; left:0; right:0; text-align:center; font-size:30px; font-weight:800; text-shadow:0 3px 12px #000; opacity:0; transition:opacity .25s; }
+  #countdown { position:absolute; top:50%; left:0; right:0; transform:translateY(-50%); text-align:center; font-size:120px; font-weight:900; text-shadow:0 6px 30px #000; }
+  #youit { position:absolute; bottom:44px; left:0; right:0; text-align:center; font-size:20px; font-weight:800; color:var(--accent); text-shadow:0 2px 10px #000; }
+  #help { position:absolute; bottom:12px; left:12px; color:var(--muted); font-size:12px; background:#0007; padding:4px 8px; border-radius:6px; }
+  table.res { width:100%; border-collapse:collapse; margin:6px 0 4px; }
+  table.res td { padding:8px 6px; border-bottom:1px solid var(--line); }
+  table.res td:last-child { text-align:right; font-variant-numeric:tabular-nums; color:var(--muted); }
+  .winner { color:var(--ok); font-weight:700; }
+</style>
+</head>
+<body>
+
+<!-- MENU -->
+<div id="menu" class="screen">
+  <div class="card">
+    <h1>Tag <span>Arena</span></h1>
+    <p class="sub">Online multiplayer tag. Don't be IT when the clock runs out.</p>
+    <label for="name">Your name</label>
+    <input id="name" maxlength="14" placeholder="Player" autocomplete="off">
+    <button id="createBtn">Create room</button>
+    <div class="divider">or join a friend</div>
+    <div class="row">
+      <div><label for="joinCode">Room code</label><input id="joinCode" maxlength="5" placeholder="ABCDE" autocomplete="off" style="text-transform:uppercase;letter-spacing:4px"></div>
+      <button id="joinBtn" class="secondary">Join</button>
+    </div>
+    <div class="err" id="menuErr"></div>
+  </div>
+</div>
+
+<!-- LOBBY -->
+<div id="lobby" class="screen hidden">
+  <div class="card">
+    <h2>Room code</h2>
+    <div class="code" id="lobbyCode">-----</div>
+    <button id="copyBtn" class="secondary" style="margin-top:0">Copy invite link</button>
+    <label>Players <span id="pcount"></span></label>
+    <ul class="players" id="plist"></ul>
+    <div id="hostControls">
+      <label for="dur">Round length</label>
+      <select id="dur"><option value="60">60 seconds</option><option value="90" selected>90 seconds</option><option value="120">2 minutes</option><option value="180">3 minutes</option></select>
+      <button id="startBtn">Start game</button>
+    </div>
+    <p class="muted" id="waitMsg" style="text-align:center;margin-top:16px">Waiting for the host to start…</p>
+    <button id="leaveBtn" class="secondary">Leave room</button>
+  </div>
+</div>
+
+<!-- RESULTS -->
+<div id="results" class="screen hidden" style="background:#0008">
+  <div class="card">
+    <h2>Round over</h2>
+    <p class="muted" style="margin:-8px 0 8px">Least time as IT wins.</p>
+    <table class="res" id="resTable"></table>
+    <div id="resHost">
+      <button id="againBtn">Play again</button>
+      <button id="toLobbyBtn" class="secondary">Back to lobby</button>
+    </div>
+    <p class="muted" id="resWait" style="text-align:center;margin-top:16px">Waiting for the host…</p>
+  </div>
+</div>
+
+<canvas id="game"></canvas>
+<div id="hud" class="hidden">
+  <div id="roomtag"></div>
+  <div id="timer">0:00</div>
+  <div id="board"></div>
+  <div id="flash"></div>
+  <div id="countdown"></div>
+  <div id="youit"></div>
+  <div id="help">Move: WASD / arrows · touch: drag anywhere</div>
+</div>
+
+<script>
+'use strict';
+// ---------- constants ----------
+const PREFIX = 'tagarena-v1-';
+const W = 1200, H = 800, R = 18;
+const SPEED = 250, IT_SPEED = 272;
+const FREEZE = 1.2, NOTAGBACK = 2.0, COUNTDOWN = 3;
+const MAX_PLAYERS = 8;
+const COLORS = ['#4dabf7','#ffd43b','#69db7c','#da77f2','#ff922b','#38d9a9','#f783ac','#a9e34b'];
+const MAPS = [
+  { name:'Courtyard',
+    walls:[[150,150,200,40],[850,150,200,40],[150,610,200,40],[850,610,200,40],[560,300,80,200],[350,370,120,60],[730,370,120,60]],
+    spawns:[[80,80],[1120,720],[1120,80],[80,720],[600,80],[600,720],[80,400],[1120,400]] },
+  { name:'Pillars',
+    walls:(() => { const w=[]; for (let i=0;i<4;i++) for (let j=0;j<3;j++) w.push([200+i*250,170+j*200,70,70]); return w; })(),
+    spawns:[[100,100],[1100,700],[1100,100],[100,700],[600,100],[600,700],[100,400],[1100,400]] },
+  { name:'Corridors',
+    walls:[[200,0,40,300],[200,500,40,300],[960,0,40,300],[960,500,40,300],[400,200,400,40],[400,560,400,40],[580,320,40,160]],
+    spawns:[[100,100],[1100,700],[1100,100],[100,700],[600,100],[600,700],[400,400],[800,400]] },
+];
+
+// ---------- dom ----------
+const $ = id => document.getElementById(id);
+const canvas = $('game'), ctx = canvas.getContext('2d');
+const show = (id, on) => $(id).classList.toggle('hidden', !on);
+
+// ---------- state ----------
+let peer = null, isHost = false, hostConn = null, myId = null, roomCode = null;
+const conns = new Map();               // host only: peerId -> conn
+const players = new Map();             // id -> player
+const game = { phase:'menu', map:0, timeLeft:0, cd:0, it:null, dur:90 };
+let snaps = [];                        // client interpolation buffer
+let lastBroadcast = 0;
+
+const now = () => performance.now() / 1000;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function genCode() {
+  const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let s = ''; for (let i = 0; i < 5; i++) s += A[Math.floor(Math.random() * A.length)];
+  return s;
+}
+function myName() {
+  const n = $('name').value.trim().slice(0, 14) || 'Player' + Math.floor(Math.random() * 100);
+  store.set('tag-name', n);
+  return n;
+}
+function menuError(msg) { $('menuErr').textContent = msg || ''; }
+
+// ---------- menu ----------
+const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
+$('name').value = store.get('tag-name') || '';
+const urlRoom = new URLSearchParams(location.search).get('room');
+if (urlRoom) { $('joinCode').value = urlRoom.toUpperCase(); }
+
+$('createBtn').onclick = () => createRoom();
+$('joinBtn').onclick = () => joinRoom($('joinCode').value.trim().toUpperCase());
+$('joinCode').addEventListener('keydown', e => { if (e.key === 'Enter') $('joinBtn').click(); });
+$('leaveBtn').onclick = () => leave();
+$('copyBtn').onclick = async () => {
+  const link = location.origin + location.pathname + '?room=' + roomCode;
+  try { await navigator.clipboard.writeText(link); $('copyBtn').textContent = 'Copied!'; }
+  catch { prompt('Copy this link:', link); }
+  setTimeout(() => $('copyBtn').textContent = 'Copy invite link', 1500);
+};
+$('startBtn').onclick = () => hostStartRound();
+$('againBtn').onclick = () => hostStartRound();
+$('toLobbyBtn').onclick = () => { game.phase = 'lobby'; broadcast({ t:'lobbyback' }); enterLobbyUI(); hostBroadcastLobby(); };
+$('dur').onchange = () => { game.dur = +$('dur').value; hostBroadcastLobby(); };
+
+function setBusy(b, which) {
+  $('createBtn').disabled = b; $('joinBtn').disabled = b;
+  $('createBtn').textContent = b && which === 'create' ? 'Connecting…' : 'Create room';
+  $('joinBtn').textContent = b && which === 'join' ? 'Joining…' : 'Join';
+}
+
+function createRoom(attempt = 0) {
+  menuError(''); setBusy(true, 'create');
+  const name = myName();
+  roomCode = genCode();
+  peer = new Peer(PREFIX + roomCode, { debug: 1 });
+  peer.on('open', id => {
+    isHost = true; myId = id;
+    players.clear();
+    players.set(id, newPlayer(id, name, COLORS[0]));
+    game.phase = 'lobby';
+    setBusy(false);
+    history.replaceState(null, '', '?room=' + roomCode);
+    enterLobbyUI(); hostBroadcastLobby();
+  });
+  peer.on('connection', hostAccept);
+  peer.on('error', err => {
+    if (err.type === 'unavailable-id' && attempt < 5) { peer.destroy(); createRoom(attempt + 1); return; }
+    console.warn(err);
+    if (game.phase === 'menu') { setBusy(false); menuError('Could not create room: ' + err.type); }
+  });
+  peer.on('disconnected', () => { if (peer && !peer.destroyed) peer.reconnect(); });
+}
+
+function joinRoom(code) {
+  menuError('');
+  if (!/^[A-Z0-9]{5}$/.test(code)) { menuError('Enter the 5-character room code.'); return; }
+  setBusy(true, 'join');
+  const name = myName();
+  roomCode = code;
+  peer = new Peer({ debug: 1 });
+  let opened = false;
+  const timeout = setTimeout(() => { if (!opened) { leave(); menuError('Could not reach that room. Check the code and try again.'); } }, 20000);
+  peer.on('open', id => {
+    myId = id; isHost = false;
+    hostConn = peer.connect(PREFIX + code, { serialization: 'json' });
+    hostConn.on('open', () => { opened = true; clearTimeout(timeout); hostConn.send({ t:'hello', name }); });
+    hostConn.on('data', clientOnMessage);
+    hostConn.on('close', () => { if (game.phase !== 'menu') { leave(); menuError('The host left the room.'); } });
+  });
+  peer.on('error', err => {
+    console.warn(err);
+    if (err.type === 'peer-unavailable') { clearTimeout(timeout); leave(); menuError('Room ' + code + ' not found.'); }
+    else if (!opened) { clearTimeout(timeout); leave(); menuError('Connection error: ' + err.type); }
+  });
+}
+
+function leave() {
+  try { if (peer) peer.destroy(); } catch {}
+  peer = null; hostConn = null; isHost = false; myId = null;
+  conns.clear(); players.clear(); snaps = [];
+  game.phase = 'menu';
+  history.replaceState(null, '', location.pathname);
+  setBusy(false);
+  show('lobby', false); show('results', false); show('hud', false); show('menu', true);
+}
+
+// ---------- players ----------
+function newPlayer(id, name, color) {
+  return { id, name, color, x: W/2, y: H/2, px: W/2, py: H/2, rx: W/2, ry: H/2,
+           input: { x:0, y:0 }, itTime: 0, frozenUntil: 0, frozen: false,
+           noTagId: null, noTagUntil: 0, playing: false };
+}
+function freeColor() {
+  const used = new Set([...players.values()].map(p => p.color));
+  return COLORS.find(c => !used.has(c)) || COLORS[players.size % COLORS.length];
+}
+
+// ---------- host networking ----------
+function hostAccept(conn) {
+  conn.on('data', msg => hostOnMessage(conn, msg));
+  conn.on('close', () => hostRemove(conn.peer));
+  conn.on('error', () => hostRemove(conn.peer));
+}
+
+function hostOnMessage(conn, msg) {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.t === 'hello') {
+    if (players.size >= MAX_PLAYERS) { conn.send({ t:'error', msg:'Room is full (8 players max).' }); setTimeout(() => conn.close(), 300); return; }
+    const name = String(msg.name || 'Player').slice(0, 14);
+    conns.set(conn.peer, conn);
+    players.set(conn.peer, newPlayer(conn.peer, name, freeColor()));
+    conn.send({ t:'welcome', id: conn.peer });
+    hostBroadcastLobby();
+    if (game.phase === 'playing' || game.phase === 'ended') {
+      conn.send({ t:'start', map: game.map, dur: game.dur });
+      if (game.phase === 'ended') conn.send(endMessage());
+    }
+  } else if (msg.t === 'i') {
+    const p = players.get(conn.peer);
+    if (p) { let x = +msg.x || 0, y = +msg.y || 0; const l = Math.hypot(x, y); if (l > 1) { x /= l; y /= l; } p.input = { x, y }; }
+  }
+}
+
+function hostRemove(id) {
+  if (!conns.has(id)) return;
+  conns.delete(id);
+  const p = players.get(id);
+  players.delete(id);
+  if (p && game.phase === 'playing') {
+    const active = [...players.values()].filter(q => q.playing);
+    if (active.length < 2) { hostEndRound(); }
+    else if (game.it === id) {
+      const np = active[Math.floor(Math.random() * active.length)];
+      game.it = np.id; np.frozenUntil = now() + FREEZE;
+      broadcast({ t:'tag', from: null, to: np.id, left: p.name }); onTag(null, np.id, p.name);
+    }
+  }
+  hostBroadcastLobby();
+}
+
+function broadcast(msg) { for (const c of conns.values()) if (c.open) c.send(msg); }
+
+function hostBroadcastLobby() {
+  const msg = { t:'lobby', hostId: myId, phase: game.phase, dur: game.dur,
+    players: [...players.values()].map(p => ({ id:p.id, name:p.name, color:p.color, playing:p.playing })) };
+  broadcast(msg);
+  applyLobby(msg);
+}
+
+function hostStartRound() {
+  if (players.size < 2) return;
+  game.map = Math.floor(Math.random() * MAPS.length);
+  game.dur = +$('dur').value;
+  game.timeLeft = game.dur; game.cd = COUNTDOWN;
+  const list = [...players.values()];
+  const spawns = MAPS[game.map].spawns.slice().sort(() => Math.random() - .5);
+  list.forEach((p, i) => {
+    const [x, y] = spawns[i % spawns.length];
+    Object.assign(p, { x, y, px:x, py:y, rx:x, ry:y, itTime:0, frozenUntil:0, frozen:false, noTagId:null, noTagUntil:0, playing:true, input:{x:0,y:0} });
+  });
+  game.it = list[Math.floor(Math.random() * list.length)].id;
+  game.phase = 'playing';
+  broadcast({ t:'start', map: game.map, dur: game.dur });
+  enterGameUI();
+  hostBroadcastLobby();
+  hostSendState();
+  flash(players.get(game.it).name + ' is IT!', players.get(game.it).color);
+}
+
+function hostSendState() {
+  const t = now();
+  const msg = { t:'s', tl: Math.round(game.timeLeft * 10) / 10, cd: Math.round(game.cd * 10) / 10, it: game.it,
+    p: [...players.values()].filter(p => p.playing).map(p => [p.id, Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10, Math.round(p.itTime * 10) / 10, t < p.frozenUntil ? 1 : 0]) };
+  broadcast(msg);
+}
+
+function hostSimulate(dt) {
+  const t = now();
+  if (game.cd > 0) { game.cd = Math.max(0, game.cd - dt); return; }
+  game.timeLeft -= dt;
+  const map = MAPS[game.map];
+  for (const p of players.values()) {
+    if (!p.playing) continue;
+    p.frozen = t < p.frozenUntil;
+    if (p.id === game.it) p.itTime += dt;
+    if (p.frozen) continue;
+    const inp = p.id === myId ? localInput() : p.input;
+    const sp = p.id === game.it ? IT_SPEED : SPEED;
+    p.x += inp.x * sp * dt; p.y += inp.y * sp * dt;
+    collide(p, map);
+  }
+  const it = players.get(game.it);
+  if (it && !it.frozen) {
+    for (const p of players.values()) {
+      if (!p.playing || p.id === it.id) continue;
+      if (it.noTagId === p.id && t < it.noTagUntil) continue;
+      if (Math.hypot(p.x - it.x, p.y - it.y) < R * 2 + 2) {
+        game.it = p.id;
+        p.frozenUntil = t + FREEZE; p.frozen = true;
+        p.noTagId = it.id; p.noTagUntil = t + NOTAGBACK;
+        broadcast({ t:'tag', from: it.id, to: p.id }); onTag(it.id, p.id);
+        break;
+      }
+    }
+  }
+  if (game.timeLeft <= 0) { game.timeLeft = 0; hostEndRound(); }
+}
+
+function endMessage() {
+  return { t:'end', results: [...players.values()].filter(p => p.playing).sort((a, b) => a.itTime - b.itTime)
+    .map(p => ({ id:p.id, name:p.name, color:p.color, itTime: Math.round(p.itTime * 10) / 10 })) };
+}
+function hostEndRound() {
+  hostSendState();
+  game.phase = 'ended';
+  const msg = endMessage();
+  broadcast(msg); showResults(msg.results);
+  for (const p of players.values()) p.playing = false;
+  hostBroadcastLobby();
+}
+
+// ---------- client networking ----------
+function clientOnMessage(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  switch (msg.t) {
+    case 'welcome': myId = msg.id; break;
+    case 'error': leave(); menuError(msg.msg); break;
+    case 'lobby': applyLobby(msg); if (game.phase === 'menu' || (msg.phase === 'lobby' && game.phase !== 'lobby')) { game.phase = 'lobby'; enterLobbyUI(); } break;
+    case 'lobbyback': game.phase = 'lobby'; enterLobbyUI(); break;
+    case 'start':
+      game.map = msg.map; game.dur = msg.dur; game.phase = 'playing'; snaps = [];
+      for (const p of players.values()) p.playing = false;
+      enterGameUI(); break;
+    case 's': clientState(msg); break;
+    case 'tag': onTag(msg.from, msg.to, msg.left); break;
+    case 'end': game.phase = 'ended'; showResults(msg.results); break;
+  }
+}
+
+function applyLobby(msg) {
+  game.dur = msg.dur;
+  const seen = new Set();
+  for (const info of msg.players) {
+    seen.add(info.id);
+    let p = players.get(info.id);
+    if (!p) { p = newPlayer(info.id, info.name, info.color); players.set(info.id, p); }
+    p.name = info.name; p.color = info.color;
+    if (!isHost) p.playingLobby = info.playing;
+  }
+  for (const id of [...players.keys()]) if (!seen.has(id)) players.delete(id);
+  renderLobby(msg.hostId);
+}
+
+function clientState(msg) {
+  const t = now();
+  game.timeLeft = msg.tl; game.cd = msg.cd; game.it = msg.it;
+  const pos = new Map();
+  const active = new Set();
+  for (const [id, x, y, itTime, frozen] of msg.p) {
+    const p = players.get(id); if (!p) continue;
+    active.add(id);
+    const firstSeen = !p.playing;
+    p.playing = true; p.itTime = itTime; p.frozen = !!frozen; p.x = x; p.y = y;
+    pos.set(id, [x, y]);
+    if (id === myId) {
+      const err = Math.hypot(x - p.px, y - p.py);
+      if (firstSeen || p.frozen || game.cd > 0 || err > 110) { p.px = x; p.py = y; }
+      else { p.px += (x - p.px) * 0.12; p.py += (y - p.py) * 0.12; }
+    } else if (firstSeen) { p.rx = x; p.ry = y; }
+  }
+  for (const p of players.values()) if (!active.has(p.id)) p.playing = false;
+  snaps.push({ time: t, pos });
+  if (snaps.length > 20) snaps.shift();
+}
+
+let lastSentInput = { x: 9, y: 9 }, lastSentAt = 0;
+function clientTick(dt) {
+  const inp = localInput();
+  const t = now();
+  if (hostConn && hostConn.open && (inp.x !== lastSentInput.x || inp.y !== lastSentInput.y || t - lastSentAt > 0.15)) {
+    hostConn.send({ t:'i', x: Math.round(inp.x * 100) / 100, y: Math.round(inp.y * 100) / 100 });
+    lastSentInput = inp; lastSentAt = t;
+  }
+  // predict own movement
+  const me = players.get(myId);
+  if (me && me.playing && game.phase === 'playing' && game.cd <= 0 && !me.frozen) {
+    const sp = myId === game.it ? IT_SPEED : SPEED;
+    const q = { x: me.px + inp.x * sp * dt, y: me.py + inp.y * sp * dt };
+    collide(q, MAPS[game.map]);
+    me.px = q.x; me.py = q.y;
+  }
+  // interpolate others ~100ms in the past
+  const rt = t - 0.1;
+  let a = null, b = null;
+  for (let i = snaps.length - 1; i >= 0; i--) { if (snaps[i].time <= rt) { a = snaps[i]; b = snaps[i + 1] || null; break; } }
+  for (const p of players.values()) {
+    if (p.id === myId || !p.playing) continue;
+    let x, y;
+    if (a && b && a.pos.has(p.id) && b.pos.has(p.id)) {
+      const k = clamp((rt - a.time) / (b.time - a.time), 0, 1);
+      const [ax, ay] = a.pos.get(p.id), [bx, by] = b.pos.get(p.id);
+      x = ax + (bx - ax) * k; y = ay + (by - ay) * k;
+    } else { x = p.x; y = p.y; }
+    p.rx = x; p.ry = y;
+  }
+}
+
+// ---------- shared game logic ----------
+function collide(p, map) {
+  p.x = clamp(p.x, R, W - R); p.y = clamp(p.y, R, H - R);
+  for (const [wx, wy, ww, wh] of map.walls) {
+    const cx = clamp(p.x, wx, wx + ww), cy = clamp(p.y, wy, wy + wh);
+    const dx = p.x - cx, dy = p.y - cy, d2 = dx * dx + dy * dy;
+    if (d2 >= R * R) continue;
+    if (d2 === 0) {
+      const l = p.x - wx, r = wx + ww - p.x, t = p.y - wy, b = wy + wh - p.y, m = Math.min(l, r, t, b);
+      if (m === l) p.x = wx - R; else if (m === r) p.x = wx + ww + R; else if (m === t) p.y = wy - R; else p.y = wy + wh + R;
+    } else { const d = Math.sqrt(d2); p.x = cx + dx / d * R; p.y = cy + dy / d * R; }
+  }
+}
+
+function onTag(from, to, leftName) {
+  const a = players.get(from), b = players.get(to);
+  if (!b) return;
+  if (leftName) flash(leftName + ' left — ' + b.name + ' is IT!', b.color);
+  else if (a) flash(a.name + ' tagged ' + b.name + '!', b.color);
+  if (to === myId && navigator.vibrate) navigator.vibrate(120);
+}
+
+let flashTimer = null;
+function flash(text, color) {
+  const f = $('flash'); f.textContent = text; f.style.color = color || '#fff'; f.style.opacity = 1;
+  clearTimeout(flashTimer); flashTimer = setTimeout(() => f.style.opacity = 0, 1600);
+}
+
+// ---------- input ----------
+const keys = new Set();
+addEventListener('keydown', e => { if (e.target.tagName === 'INPUT') return; keys.add(e.code); if (e.code.startsWith('Arrow')) e.preventDefault(); });
+addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+let touch = null; // {id, ox, oy, x, y}
+canvas.addEventListener('touchstart', e => { const t = e.changedTouches[0]; if (!touch) touch = { id: t.identifier, ox: t.clientX, oy: t.clientY, x: t.clientX, y: t.clientY }; e.preventDefault(); }, { passive:false });
+canvas.addEventListener('touchmove', e => { for (const t of e.changedTouches) if (touch && t.identifier === touch.id) { touch.x = t.clientX; touch.y = t.clientY; } e.preventDefault(); }, { passive:false });
+const endTouch = e => { for (const t of e.changedTouches) if (touch && t.identifier === touch.id) touch = null; };
+canvas.addEventListener('touchend', endTouch); canvas.addEventListener('touchcancel', endTouch);
+
+function localInput() {
+  let x = 0, y = 0;
+  if (keys.has('KeyA') || keys.has('ArrowLeft')) x -= 1;
+  if (keys.has('KeyD') || keys.has('ArrowRight')) x += 1;
+  if (keys.has('KeyW') || keys.has('ArrowUp')) y -= 1;
+  if (keys.has('KeyS') || keys.has('ArrowDown')) y += 1;
+  if (touch) { const dx = touch.x - touch.ox, dy = touch.y - touch.oy, l = Math.hypot(dx, dy); if (l > 8) { x = dx / l * Math.min(1, l / 50); y = dy / l * Math.min(1, l / 50); } }
+  const l = Math.hypot(x, y); if (l > 1) { x /= l; y /= l; }
+  return { x, y };
+}
+
+// ---------- UI ----------
+function enterLobbyUI() {
+  show('menu', false); show('results', false); show('hud', false); show('lobby', true);
+  $('lobbyCode').textContent = roomCode;
+  $('dur').value = String(game.dur);
+}
+function enterGameUI() {
+  show('menu', false); show('lobby', false); show('results', false); show('hud', true);
+  $('roomtag').textContent = 'Room ' + roomCode + ' · ' + MAPS[game.map].name;
+}
+function renderLobby(hostId) {
+  const list = [...players.values()];
+  $('pcount').textContent = '(' + list.length + '/' + MAX_PLAYERS + ')';
+  $('plist').innerHTML = list.map(p => `<li><span class="dot" style="background:${p.color}"></span>${esc(p.name)}${p.id === myId ? ' <span class="muted">(you)</span>' : ''}${p.id === hostId ? '<span class="tag">host</span>' : ''}${(p.playing || p.playingLobby) && game.phase !== 'lobby' ? '<span class="tag">in game</span>' : ''}</li>`).join('');
+  show('hostControls', isHost); show('waitMsg', !isHost);
+  $('startBtn').disabled = list.length < 2;
+  $('startBtn').textContent = list.length < 2 ? 'Need at least 2 players' : 'Start game';
+}
+function showResults(results) {
+  show('results', true);
+  $('resTable').innerHTML = results.map((r, i) => `<tr><td>${i + 1}.</td><td><span class="dot" style="background:${r.color};display:inline-block;vertical-align:middle;margin-right:8px"></span><span class="${i === 0 ? 'winner' : ''}">${esc(r.name)}${i === 0 ? ' 🏆' : ''}${r.id === myId ? ' (you)' : ''}</span></td><td>${r.itTime.toFixed(1)}s as IT</td></tr>`).join('');
+  show('resHost', isHost); show('resWait', !isHost);
+}
+function updateHUD() {
+  const tl = Math.max(0, Math.ceil(game.timeLeft));
+  $('timer').textContent = Math.floor(tl / 60) + ':' + String(tl % 60).padStart(2, '0');
+  $('timer').style.color = tl <= 10 && game.cd <= 0 ? 'var(--accent)' : '';
+  $('countdown').textContent = game.phase === 'playing' && game.cd > 0 ? Math.ceil(game.cd) : '';
+  const list = [...players.values()].filter(p => p.playing).sort((a, b) => a.itTime - b.itTime);
+  $('board').innerHTML = list.map(p => `<div class="${p.id === game.it ? 'it' : ''}"><span class="dot" style="background:${p.color};width:10px;height:10px"></span>${esc(p.name)}${p.id === game.it ? ' (IT)' : ''}<span class="t">${p.itTime.toFixed(1)}s</span></div>`).join('');
+  const me = players.get(myId);
+  $('youit').textContent = me && me.playing && game.phase === 'playing' ? (game.it === myId ? (me.frozen ? "You're IT! Get ready…" : "You're IT! Tag someone!") : '') : (game.phase === 'playing' ? 'Spectating — you will join next round' : '');
+}
+
+// ---------- rendering ----------
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = innerWidth * dpr; canvas.height = innerHeight * dpr;
+}
+addEventListener('resize', resize); resize();
+
+function drawPos(p) {
+  if (isHost) return [p.x, p.y];
+  if (p.id === myId) return [p.px, p.py];
+  return [p.rx, p.ry];
+}
+
+function render() {
+  const dpr = window.devicePixelRatio || 1;
+  const cw = canvas.width, ch = canvas.height;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#0f1220'; ctx.fillRect(0, 0, cw, ch);
+  if (game.phase !== 'playing' && game.phase !== 'ended') { drawMenuBackdrop(cw, ch); return; }
+  const s = Math.min(cw / (W + 40), ch / (H + 40));
+  ctx.setTransform(s, 0, 0, s, (cw - W * s) / 2, (ch - H * s) / 2);
+  // floor
+  ctx.fillStyle = '#171c30'; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#1f2540'; ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 50; x < W; x += 50) { ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+  for (let y = 50; y < H; y += 50) { ctx.moveTo(0, y); ctx.lineTo(W, y); }
+  ctx.stroke();
+  // walls
+  for (const [x, y, w, h] of MAPS[game.map].walls) {
+    ctx.fillStyle = '#2f3758'; ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = '#414b75'; ctx.fillRect(x, y, w, 5);
+  }
+  ctx.strokeStyle = '#414b75'; ctx.lineWidth = 6; ctx.strokeRect(-3, -3, W + 6, H + 6);
+  // players
+  const t = now();
+  const list = [...players.values()].filter(p => p.playing).sort((a, b) => (a.id === game.it) - (b.id === game.it));
+  for (const p of list) {
+    const [x, y] = drawPos(p);
+    const isIt = p.id === game.it;
+    ctx.globalAlpha = p.frozen ? 0.55 : 1;
+    if (isIt) {
+      const pulse = 6 + Math.sin(t * 8) * 3;
+      ctx.beginPath(); ctx.arc(x, y, R + pulse, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255,77,109,0.25)'; ctx.fill();
+    }
+    ctx.beginPath(); ctx.arc(x, y + 3, R, 0, Math.PI * 2); ctx.fillStyle = '#0006'; ctx.fill();
+    ctx.beginPath(); ctx.arc(x, y, R, 0, Math.PI * 2); ctx.fillStyle = p.color; ctx.fill();
+    ctx.lineWidth = p.id === myId ? 4 : 2; ctx.strokeStyle = isIt ? '#ff4d6d' : (p.id === myId ? '#fff' : '#0008'); ctx.stroke();
+    ctx.globalAlpha = 1;
+    ctx.textAlign = 'center'; ctx.font = '600 15px system-ui, sans-serif';
+    ctx.fillStyle = '#000a'; ctx.fillText(p.name, x + 1, y + R + 19);
+    ctx.fillStyle = '#fff'; ctx.fillText(p.name, x, y + R + 18);
+    if (isIt) {
+      ctx.font = '900 16px system-ui, sans-serif'; ctx.fillStyle = '#ff4d6d';
+      ctx.fillText('IT', x, y - R - 8);
+    }
+  }
+  // touch joystick indicator
+  if (touch) {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.beginPath(); ctx.arc(touch.ox, touch.oy, 50, 0, Math.PI * 2); ctx.strokeStyle = '#fff4'; ctx.lineWidth = 3; ctx.stroke();
+    const dx = touch.x - touch.ox, dy = touch.y - touch.oy, l = Math.hypot(dx, dy), k = l > 50 ? 50 / l : 1;
+    ctx.beginPath(); ctx.arc(touch.ox + dx * k, touch.oy + dy * k, 20, 0, Math.PI * 2); ctx.fillStyle = '#fff5'; ctx.fill();
+  }
+}
+
+const deco = Array.from({ length: 14 }, (_, i) => ({ x: Math.random(), y: Math.random(), vx: (Math.random() - .5) * .04, vy: (Math.random() - .5) * .04, c: COLORS[i % COLORS.length] }));
+function drawMenuBackdrop(cw, ch) {
+  const dpr = window.devicePixelRatio || 1;
+  for (const d of deco) {
+    d.x += d.vx / 60; d.y += d.vy / 60;
+    if (d.x < 0 || d.x > 1) d.vx *= -1; if (d.y < 0 || d.y > 1) d.vy *= -1;
+    ctx.beginPath(); ctx.arc(d.x * cw, d.y * ch, 16 * dpr, 0, Math.PI * 2);
+    ctx.fillStyle = d.c + '33'; ctx.fill();
+  }
+}
+
+// ---------- main loop ----------
+let last = now();
+function frame() {
+  const t = now();
+  const dt = Math.min(0.05, t - last); last = t;
+  if (game.phase === 'playing') {
+    if (isHost) {
+      hostSimulate(dt);
+      if (game.phase === 'playing' && t - lastBroadcast > 0.05) { hostSendState(); lastBroadcast = t; }
+    } else clientTick(dt);
+    updateHUD();
+  }
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// Host keeps simulating even if its tab is in the background (rAF pauses there).
+setInterval(() => {
+  if (isHost && game.phase === 'playing' && now() - last > 0.2) {
+    const t = now(); const dt = Math.min(0.25, t - last); last = t;
+    hostSimulate(dt); if (game.phase === 'playing') hostSendState();
+  }
+}, 100);
+</script>
+</body>
+</html>
