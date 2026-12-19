@@ -17,7 +17,8 @@ Rules: no freeze after a tag — the game never pauses. The new IT just can't ta
 - Single `index.html`, no build step.
 - Players connect peer-to-peer with WebRTC via [PeerJS](https://peerjs.com). The free PeerJS cloud server is only used to find each other by room code.
 - The room creator's browser is the host: it runs the tag rules and timer and streams positions to everyone (30×/s). Each player moves their own character locally, so your movement has zero lag; opponents are drawn smoothly ~100 ms behind using timestamped updates. If the host leaves, the room closes.
-- Some strict networks (certain corporate / mobile carrier NATs) can block direct WebRTC connections. Adding a TURN server to the `new Peer(...)` config fixes that.
+- Some networks (often school/office Wi-Fi) block all UDP, which direct WebRTC needs. The game detects this on the menu and shows a warning, and explains failed joins. Mobile data or home Wi-Fi usually works.
+- To make it work on those networks too, add a TURN relay: get free credentials (e.g. metered.ca or Cloudflare) and put them in `TURN_SERVERS` near the top of the script in `index.html`.
 
 ## Run locally
 ```

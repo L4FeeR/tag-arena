@@ -27,6 +27,7 @@
   .row button { flex:0 0 auto; width:auto; }
   .divider { text-align:center; color:var(--muted); font-size:13px; margin:18px 0 4px; }
   .err { color:#ff8fa3; font-size:14px; min-height:20px; margin-top:12px; }
+  .warn { color:#ffd8a8; background:#3a2a14; border:1px solid #6b4a1f; border-radius:10px; font-size:13px; line-height:1.4; padding:10px 12px; margin-top:12px; }
   .code { font-family:ui-monospace,Menlo,monospace; font-size:40px; letter-spacing:8px; text-align:center; background:#0f1324; border-radius:12px; padding:10px; margin-bottom:8px; }
   ul.players { list-style:none; padding:0; margin:8px 0 0; max-height:260px; overflow:auto; }
   ul.players li { display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:8px; background:#0f1324; margin-bottom:6px; }
@@ -67,6 +68,7 @@
       <button id="joinBtn" class="secondary">Join</button>
     </div>
     <div class="err" id="menuErr"></div>
+    <div class="warn hidden" id="netWarn">⚠️ Your network seems to block direct game connections (common on school/office Wi-Fi). If joining fails, switch to mobile data or home Wi-Fi.</div>
   </div>
 </div>
 
@@ -83,6 +85,7 @@
       <select id="dur"><option value="60">60 seconds</option><option value="90" selected>90 seconds</option><option value="120">2 minutes</option><option value="180">3 minutes</option></select>
       <button id="startBtn">Start game</button>
     </div>
+    <div class="warn hidden" id="lobbyNote"></div>
     <p class="muted" id="waitMsg" style="text-align:center;margin-top:16px">Waiting for the host to start…</p>
     <button id="leaveBtn" class="secondary">Leave room</button>
   </div>
@@ -122,6 +125,18 @@ const SPEED = 250, IT_SPEED = 272;
 const NOTAGBACK = 1.5, COUNTDOWN = 3;      // no freeze after a tag; the tagger just can't be tagged straight back
 const SEND_HZ = 30, INTERP = 0.1;          // network rate, client render delay for opponents
 const MAX_PLAYERS = 8;
+// Connection helpers. STUN lets players behind home routers / mobile data find each other.
+// Networks that block all UDP (some school/office Wi-Fi) also need a TURN relay: get free
+// credentials (e.g. metered.ca or Cloudflare Calls TURN) and add them to TURN_SERVERS like:
+//   { urls: ['turn:YOUR_HOST:443?transport=tcp', 'turns:YOUR_HOST:443'], username: '...', credential: '...' }
+const TURN_SERVERS = [];
+const ICE_SERVERS = [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:global.stun.twilio.com:3478' },
+  ...TURN_SERVERS,
+];
+const PEER_OPTS = { debug: 1, config: { iceServers: ICE_SERVERS } };
 const COLORS = ['#4dabf7','#ffd43b','#69db7c','#da77f2','#ff922b','#38d9a9','#f783ac','#a9e34b'];
 const MAPS = [
   { name:'Courtyard',
@@ -196,7 +211,7 @@ function createRoom(attempt = 0) {
   menuError(''); setBusy(true, 'create');
   const name = myName();
   roomCode = genCode();
-  peer = new Peer(PREFIX + roomCode, { debug: 1 });
+  peer = new Peer(PREFIX + roomCode, PEER_OPTS);
   peer.on('open', id => {
     isHost = true; myId = id;
     players.clear();
@@ -221,9 +236,13 @@ function joinRoom(code) {
   setBusy(true, 'join');
   const name = myName();
   roomCode = code;
-  peer = new Peer({ debug: 1 });
+  peer = new Peer(PEER_OPTS);
   let opened = false;
-  const timeout = setTimeout(() => { if (!opened) { leave(); menuError('Could not reach that room. Check the code and try again.'); } }, 20000);
+  // A missing room fails fast with 'peer-unavailable'; a room that exists but never opens
+  // a channel means a network in between is blocking the direct connection.
+  const timeout = setTimeout(() => { if (!opened) { const found = !!hostConn; leave(); menuError(found
+    ? 'Found the room but could not connect. One of you is on a network that blocks game connections (school/office Wi-Fi?). Try mobile data or home Wi-Fi.'
+    : 'Could not reach the matchmaking server. Check your internet and try again.'); } }, 18000);
   peer.on('open', id => {
     myId = id; isHost = false;
     hostConn = peer.connect(PREFIX + code, { serialization: 'json' });
@@ -245,8 +264,23 @@ function leave() {
   game.phase = 'menu';
   history.replaceState(null, '', location.pathname);
   setBusy(false);
-  show('lobby', false); show('results', false); show('hud', false); show('menu', true);
+  show('lobby', false); show('results', false); show('hud', false); show('menu', true); show('lobbyNote', false);
 }
+
+// Probe once: if no public (srflx/relay) ICE candidate shows up, UDP is probably blocked.
+async function checkNetwork() {
+  try {
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    let ok = false;
+    pc.onicecandidate = e => { if (e.candidate && / typ (srflx|relay)/.test(e.candidate.candidate)) ok = true; };
+    pc.createDataChannel('probe');
+    await pc.setLocalDescription(await pc.createOffer());
+    await new Promise(r => setTimeout(r, 4000));
+    pc.close();
+    show('netWarn', !ok);
+  } catch {}
+}
+checkNetwork();
 
 // ---------- players ----------
 function newPlayer(id, name, color) {
@@ -260,6 +294,12 @@ function freeColor() {
 
 // ---------- host networking ----------
 function hostAccept(conn) {
+  setTimeout(() => {
+    if (!conn.open && !conns.has(conn.peer) && isHost) {
+      $('lobbyNote').textContent = 'Someone tried to join but the connection was blocked by a network. If it keeps happening, try mobile data or home Wi-Fi.';
+      show('lobbyNote', true);
+    }
+  }, 16000);
   conn.on('data', msg => hostOnMessage(conn, msg));
   conn.on('close', () => hostRemove(conn.peer));
   conn.on('error', () => hostRemove(conn.peer));
