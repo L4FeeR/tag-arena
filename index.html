@@ -119,7 +119,8 @@
 const PREFIX = 'tagarena-v1-';
 const W = 1200, H = 800, R = 18;
 const SPEED = 250, IT_SPEED = 272;
-const FREEZE = 1.2, NOTAGBACK = 2.0, COUNTDOWN = 3;
+const NOTAGBACK = 1.5, COUNTDOWN = 3;      // no freeze after a tag; the tagger just can't be tagged straight back
+const SEND_HZ = 30, INTERP = 0.1;          // network rate, client render delay for opponents
 const MAX_PLAYERS = 8;
 const COLORS = ['#4dabf7','#ffd43b','#69db7c','#da77f2','#ff922b','#38d9a9','#f783ac','#a9e34b'];
 const MAPS = [
@@ -143,9 +144,10 @@ const show = (id, on) => $(id).classList.toggle('hidden', !on);
 let peer = null, isHost = false, hostConn = null, myId = null, roomCode = null;
 const conns = new Map();               // host only: peerId -> conn
 const players = new Map();             // id -> player
-const game = { phase:'menu', map:0, timeLeft:0, cd:0, it:null, dur:90 };
-let snaps = [];                        // client interpolation buffer
-let lastBroadcast = 0;
+const game = { phase:'menu', map:0, timeLeft:0, cd:0, it:null, dur:90, round:0 };
+let snaps = [];                        // client interpolation buffer (host timestamps)
+let lastBroadcast = 0, stateSeq = 0, lastStateSeq = -1, clockOffset = null;
+let posSeq = 0, lastPosSent = 0, pingMs = null;
 
 const now = () => performance.now() / 1000;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -249,8 +251,7 @@ function leave() {
 // ---------- players ----------
 function newPlayer(id, name, color) {
   return { id, name, color, x: W/2, y: H/2, px: W/2, py: H/2, rx: W/2, ry: H/2,
-           input: { x:0, y:0 }, itTime: 0, frozenUntil: 0, frozen: false,
-           noTagId: null, noTagUntil: 0, playing: false };
+           itTime: 0, noTagId: null, noTagUntil: 0, playing: false, lastSeq: -1, lastPosT: 0 };
 }
 function freeColor() {
   const used = new Set([...players.values()].map(p => p.color));
@@ -274,12 +275,23 @@ function hostOnMessage(conn, msg) {
     conn.send({ t:'welcome', id: conn.peer });
     hostBroadcastLobby();
     if (game.phase === 'playing' || game.phase === 'ended') {
-      conn.send({ t:'start', map: game.map, dur: game.dur });
+      conn.send({ t:'start', map: game.map, dur: game.dur, round: game.round });
       if (game.phase === 'ended') conn.send(endMessage());
     }
-  } else if (msg.t === 'i') {
+  } else if (msg.t === 'p') {
+    // Client owns its movement; host only sanity-checks it (speed + walls).
     const p = players.get(conn.peer);
-    if (p) { let x = +msg.x || 0, y = +msg.y || 0; const l = Math.hypot(x, y); if (l > 1) { x /= l; y /= l; } p.input = { x, y }; }
+    if (!p || !p.playing || game.phase !== 'playing' || msg.r !== game.round || game.cd > 0) return;
+    if (!(msg.s > p.lastSeq)) return;          // drop stale / out-of-order packets
+    p.lastSeq = msg.s;
+    const t = now(), dt = Math.max(0.05, t - p.lastPosT); p.lastPosT = t;
+    let dx = (+msg.x || 0) - p.x, dy = (+msg.y || 0) - p.y;
+    const d = Math.hypot(dx, dy), maxD = IT_SPEED * dt * 2 + 30;
+    if (d > maxD) { dx *= maxD / d; dy *= maxD / d; }
+    p.x += dx; p.y += dy;
+    collide(p, MAPS[game.map]);
+  } else if (msg.t === 'ping') {
+    conn.send({ t:'pong', c: msg.c });
   }
 }
 
@@ -293,7 +305,7 @@ function hostRemove(id) {
     if (active.length < 2) { hostEndRound(); }
     else if (game.it === id) {
       const np = active[Math.floor(Math.random() * active.length)];
-      game.it = np.id; np.frozenUntil = now() + FREEZE;
+      game.it = np.id;
       broadcast({ t:'tag', from: null, to: np.id, left: p.name }); onTag(null, np.id, p.name);
     }
   }
@@ -313,16 +325,16 @@ function hostStartRound() {
   if (players.size < 2) return;
   game.map = Math.floor(Math.random() * MAPS.length);
   game.dur = +$('dur').value;
-  game.timeLeft = game.dur; game.cd = COUNTDOWN;
+  game.timeLeft = game.dur; game.cd = COUNTDOWN; game.round++;
   const list = [...players.values()];
   const spawns = MAPS[game.map].spawns.slice().sort(() => Math.random() - .5);
   list.forEach((p, i) => {
     const [x, y] = spawns[i % spawns.length];
-    Object.assign(p, { x, y, px:x, py:y, rx:x, ry:y, itTime:0, frozenUntil:0, frozen:false, noTagId:null, noTagUntil:0, playing:true, input:{x:0,y:0} });
+    Object.assign(p, { x, y, px:x, py:y, rx:x, ry:y, itTime:0, noTagId:null, noTagUntil:0, playing:true, lastSeq:-1, lastPosT:now() });
   });
   game.it = list[Math.floor(Math.random() * list.length)].id;
   game.phase = 'playing';
-  broadcast({ t:'start', map: game.map, dur: game.dur });
+  broadcast({ t:'start', map: game.map, dur: game.dur, round: game.round });
   enterGameUI();
   hostBroadcastLobby();
   hostSendState();
@@ -330,9 +342,9 @@ function hostStartRound() {
 }
 
 function hostSendState() {
-  const t = now();
-  const msg = { t:'s', tl: Math.round(game.timeLeft * 10) / 10, cd: Math.round(game.cd * 10) / 10, it: game.it,
-    p: [...players.values()].filter(p => p.playing).map(p => [p.id, Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10, Math.round(p.itTime * 10) / 10, t < p.frozenUntil ? 1 : 0]) };
+  const msg = { t:'s', n: ++stateSeq, ts: Math.round(now() * 1000), r: game.round,
+    tl: Math.round(game.timeLeft * 10) / 10, cd: Math.round(game.cd * 10) / 10, it: game.it,
+    p: [...players.values()].filter(p => p.playing).map(p => [p.id, Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10, Math.round(p.itTime * 10) / 10]) };
   broadcast(msg);
 }
 
@@ -343,22 +355,21 @@ function hostSimulate(dt) {
   const map = MAPS[game.map];
   for (const p of players.values()) {
     if (!p.playing) continue;
-    p.frozen = t < p.frozenUntil;
     if (p.id === game.it) p.itTime += dt;
-    if (p.frozen) continue;
-    const inp = p.id === myId ? localInput() : p.input;
-    const sp = p.id === game.it ? IT_SPEED : SPEED;
-    p.x += inp.x * sp * dt; p.y += inp.y * sp * dt;
-    collide(p, map);
+  }
+  const me = players.get(myId);
+  if (me && me.playing) {           // host moves itself; clients send their own positions
+    const inp = localInput(), sp = myId === game.it ? IT_SPEED : SPEED;
+    me.x += inp.x * sp * dt; me.y += inp.y * sp * dt;
+    collide(me, map);
   }
   const it = players.get(game.it);
-  if (it && !it.frozen) {
+  if (it) {
     for (const p of players.values()) {
       if (!p.playing || p.id === it.id) continue;
       if (it.noTagId === p.id && t < it.noTagUntil) continue;
-      if (Math.hypot(p.x - it.x, p.y - it.y) < R * 2 + 2) {
+      if (Math.hypot(p.x - it.x, p.y - it.y) < R * 2 + 4) {
         game.it = p.id;
-        p.frozenUntil = t + FREEZE; p.frozen = true;
         p.noTagId = it.id; p.noTagUntil = t + NOTAGBACK;
         broadcast({ t:'tag', from: it.id, to: p.id }); onTag(it.id, p.id);
         break;
@@ -390,12 +401,14 @@ function clientOnMessage(msg) {
     case 'lobby': applyLobby(msg); if (game.phase === 'menu' || (msg.phase === 'lobby' && game.phase !== 'lobby')) { game.phase = 'lobby'; enterLobbyUI(); } break;
     case 'lobbyback': game.phase = 'lobby'; enterLobbyUI(); break;
     case 'start':
-      game.map = msg.map; game.dur = msg.dur; game.phase = 'playing'; snaps = [];
+      game.map = msg.map; game.dur = msg.dur; game.round = msg.round; game.phase = 'playing';
+      snaps = []; lastStateSeq = -1; clockOffset = null;
       for (const p of players.values()) p.playing = false;
       enterGameUI(); break;
     case 's': clientState(msg); break;
     case 'tag': onTag(msg.from, msg.to, msg.left); break;
     case 'end': game.phase = 'ended'; showResults(msg.results); break;
+    case 'pong': pingMs = Math.round((now() - msg.c) * 1000); break;
   }
 }
 
@@ -414,58 +427,73 @@ function applyLobby(msg) {
 }
 
 function clientState(msg) {
-  const t = now();
+  if (msg.r !== game.round || !(msg.n > lastStateSeq)) return;   // stale or out of order: ignore
+  lastStateSeq = msg.n;
+  const t = now(), ts = msg.ts / 1000;
+  // Estimate host clock offset from the least-delayed packets, drifting slowly.
+  const sample = t - ts;
+  if (clockOffset === null || sample < clockOffset) clockOffset = sample;
+  else clockOffset += (sample - clockOffset) * 0.02;
   game.timeLeft = msg.tl; game.cd = msg.cd; game.it = msg.it;
   const pos = new Map();
   const active = new Set();
-  for (const [id, x, y, itTime, frozen] of msg.p) {
+  for (const [id, x, y, itTime] of msg.p) {
     const p = players.get(id); if (!p) continue;
     active.add(id);
     const firstSeen = !p.playing;
-    p.playing = true; p.itTime = itTime; p.frozen = !!frozen; p.x = x; p.y = y;
+    p.playing = true; p.itTime = itTime; p.x = x; p.y = y;
     pos.set(id, [x, y]);
     if (id === myId) {
-      const err = Math.hypot(x - p.px, y - p.py);
-      if (firstSeen || p.frozen || game.cd > 0 || err > 110) { p.px = x; p.py = y; }
-      else { p.px += (x - p.px) * 0.12; p.py += (y - p.py) * 0.12; }
+      // We own our position; only snap if the host disagrees a lot (new round, rejected move).
+      if (firstSeen || game.cd > 0 || Math.hypot(x - p.px, y - p.py) > 160) { p.px = x; p.py = y; }
     } else if (firstSeen) { p.rx = x; p.ry = y; }
   }
   for (const p of players.values()) if (!active.has(p.id)) p.playing = false;
-  snaps.push({ time: t, pos });
-  if (snaps.length > 20) snaps.shift();
+  snaps.push({ ts, pos });
+  if (snaps.length > 30) snaps.shift();
 }
 
-let lastSentInput = { x: 9, y: 9 }, lastSentAt = 0;
 function clientTick(dt) {
   const inp = localInput();
   const t = now();
-  if (hostConn && hostConn.open && (inp.x !== lastSentInput.x || inp.y !== lastSentInput.y || t - lastSentAt > 0.15)) {
-    hostConn.send({ t:'i', x: Math.round(inp.x * 100) / 100, y: Math.round(inp.y * 100) / 100 });
-    lastSentInput = inp; lastSentAt = t;
-  }
-  // predict own movement
+  // move ourselves instantly — no waiting for the host
   const me = players.get(myId);
-  if (me && me.playing && game.phase === 'playing' && game.cd <= 0 && !me.frozen) {
+  if (me && me.playing && game.phase === 'playing' && game.cd <= 0) {
     const sp = myId === game.it ? IT_SPEED : SPEED;
     const q = { x: me.px + inp.x * sp * dt, y: me.py + inp.y * sp * dt };
     collide(q, MAPS[game.map]);
     me.px = q.x; me.py = q.y;
   }
-  // interpolate others ~100ms in the past
-  const rt = t - 0.1;
+  if (hostConn && hostConn.open && me && me.playing && t - lastPosSent >= 1 / SEND_HZ - 0.002) {
+    hostConn.send({ t:'p', s: ++posSeq, r: game.round, x: Math.round(me.px * 10) / 10, y: Math.round(me.py * 10) / 10 });
+    lastPosSent = t;
+  }
+  // draw opponents INTERP seconds in the past (host clock), interpolating between snapshots
+  if (clockOffset === null || !snaps.length) return;
+  const rt = t - clockOffset - INTERP;
   let a = null, b = null;
-  for (let i = snaps.length - 1; i >= 0; i--) { if (snaps[i].time <= rt) { a = snaps[i]; b = snaps[i + 1] || null; break; } }
+  for (let i = snaps.length - 1; i >= 0; i--) { if (snaps[i].ts <= rt) { a = snaps[i]; b = snaps[i + 1] || null; break; } }
+  const n = snaps.length;
   for (const p of players.values()) {
     if (p.id === myId || !p.playing) continue;
-    let x, y;
+    let x = p.x, y = p.y;
     if (a && b && a.pos.has(p.id) && b.pos.has(p.id)) {
-      const k = clamp((rt - a.time) / (b.time - a.time), 0, 1);
+      const k = clamp((rt - a.ts) / (b.ts - a.ts), 0, 1);
       const [ax, ay] = a.pos.get(p.id), [bx, by] = b.pos.get(p.id);
       x = ax + (bx - ax) * k; y = ay + (by - ay) * k;
-    } else { x = p.x; y = p.y; }
-    p.rx = x; p.ry = y;
+    } else if (!b && n >= 2 && snaps[n - 1].pos.has(p.id) && snaps[n - 2].pos.has(p.id)) {
+      // packets late: keep them moving briefly along their last direction instead of freezing
+      const s1 = snaps[n - 2], s2 = snaps[n - 1], span = s2.ts - s1.ts;
+      const k = span > 0 ? Math.min(rt - s2.ts, 0.15) / span : 0;
+      const [ax, ay] = s1.pos.get(p.id), [bx, by] = s2.pos.get(p.id);
+      x = bx + (bx - ax) * k; y = by + (by - ay) * k;
+    }
+    // ease toward the target so corrections never teleport
+    const e = 1 - Math.exp(-dt * 30);
+    p.rx += (x - p.rx) * e; p.ry += (y - p.ry) * e;
   }
 }
+setInterval(() => { if (!isHost && hostConn && hostConn.open) hostConn.send({ t:'ping', c: now() }); }, 2000);
 
 // ---------- shared game logic ----------
 function collide(p, map) {
@@ -525,7 +553,10 @@ function enterLobbyUI() {
 }
 function enterGameUI() {
   show('menu', false); show('lobby', false); show('results', false); show('hud', true);
-  $('roomtag').textContent = 'Room ' + roomCode + ' · ' + MAPS[game.map].name;
+  updateRoomTag();
+}
+function updateRoomTag() {
+  $('roomtag').textContent = 'Room ' + roomCode + ' · ' + MAPS[game.map].name + (isHost ? ' · you host' : pingMs !== null ? ' · ping ' + pingMs + ' ms' : '');
 }
 function renderLobby(hostId) {
   const list = [...players.values()];
@@ -541,6 +572,7 @@ function showResults(results) {
   show('resHost', isHost); show('resWait', !isHost);
 }
 function updateHUD() {
+  updateRoomTag();
   const tl = Math.max(0, Math.ceil(game.timeLeft));
   $('timer').textContent = Math.floor(tl / 60) + ':' + String(tl % 60).padStart(2, '0');
   $('timer').style.color = tl <= 10 && game.cd <= 0 ? 'var(--accent)' : '';
@@ -548,7 +580,7 @@ function updateHUD() {
   const list = [...players.values()].filter(p => p.playing).sort((a, b) => a.itTime - b.itTime);
   $('board').innerHTML = list.map(p => `<div class="${p.id === game.it ? 'it' : ''}"><span class="dot" style="background:${p.color};width:10px;height:10px"></span>${esc(p.name)}${p.id === game.it ? ' (IT)' : ''}<span class="t">${p.itTime.toFixed(1)}s</span></div>`).join('');
   const me = players.get(myId);
-  $('youit').textContent = me && me.playing && game.phase === 'playing' ? (game.it === myId ? (me.frozen ? "You're IT! Get ready…" : "You're IT! Tag someone!") : '') : (game.phase === 'playing' ? 'Spectating — you will join next round' : '');
+  $('youit').textContent = me && me.playing && game.phase === 'playing' ? (game.it === myId ? "You're IT! Tag someone!" : '') : (game.phase === 'playing' ? 'Spectating — you will join next round' : '');
 }
 
 // ---------- rendering ----------
@@ -559,7 +591,7 @@ function resize() {
 addEventListener('resize', resize); resize();
 
 function drawPos(p) {
-  if (isHost) return [p.x, p.y];
+  if (isHost) return p.id === myId ? [p.x, p.y] : [p.rx, p.ry];
   if (p.id === myId) return [p.px, p.py];
   return [p.rx, p.ry];
 }
@@ -591,7 +623,6 @@ function render() {
   for (const p of list) {
     const [x, y] = drawPos(p);
     const isIt = p.id === game.it;
-    ctx.globalAlpha = p.frozen ? 0.55 : 1;
     if (isIt) {
       const pulse = 6 + Math.sin(t * 8) * 3;
       ctx.beginPath(); ctx.arc(x, y, R + pulse, 0, Math.PI * 2);
@@ -600,7 +631,6 @@ function render() {
     ctx.beginPath(); ctx.arc(x, y + 3, R, 0, Math.PI * 2); ctx.fillStyle = '#0006'; ctx.fill();
     ctx.beginPath(); ctx.arc(x, y, R, 0, Math.PI * 2); ctx.fillStyle = p.color; ctx.fill();
     ctx.lineWidth = p.id === myId ? 4 : 2; ctx.strokeStyle = isIt ? '#ff4d6d' : (p.id === myId ? '#fff' : '#0008'); ctx.stroke();
-    ctx.globalAlpha = 1;
     ctx.textAlign = 'center'; ctx.font = '600 15px system-ui, sans-serif';
     ctx.fillStyle = '#000a'; ctx.fillText(p.name, x + 1, y + R + 19);
     ctx.fillStyle = '#fff'; ctx.fillText(p.name, x, y + R + 18);
@@ -636,8 +666,9 @@ function frame() {
   const dt = Math.min(0.05, t - last); last = t;
   if (game.phase === 'playing') {
     if (isHost) {
-      hostSimulate(dt);
-      if (game.phase === 'playing' && t - lastBroadcast > 0.05) { hostSendState(); lastBroadcast = t; }
+      hostStep();                          // sim at display rate while visible (worker covers background)
+      const e = 1 - Math.exp(-dt * 25);    // smooth other players' incoming positions
+      for (const p of players.values()) if (p.id !== myId) { p.rx += (p.x - p.rx) * e; p.ry += (p.y - p.ry) * e; }
     } else clientTick(dt);
     updateHUD();
   }
@@ -646,13 +677,20 @@ function frame() {
 }
 requestAnimationFrame(frame);
 
-// Host keeps simulating even if its tab is in the background (rAF pauses there).
-setInterval(() => {
-  if (isHost && game.phase === 'playing' && now() - last > 0.2) {
-    const t = now(); const dt = Math.min(0.25, t - last); last = t;
-    hostSimulate(dt); if (game.phase === 'playing') hostSendState();
-  }
-}, 100);
+// Host simulation runs on a Web Worker timer: steady 60 Hz, and it keeps going
+// when the host's tab is in the background (where rAF/setInterval get throttled).
+let lastSim = now();
+function hostStep() {
+  const t = now();
+  if (!isHost || game.phase !== 'playing') { lastSim = t; return; }
+  const dt = Math.min(0.1, t - lastSim); lastSim = t;
+  hostSimulate(dt);
+  if (game.phase === 'playing' && t - lastBroadcast >= 1 / SEND_HZ - 0.002) { hostSendState(); lastBroadcast = t; }
+}
+try {
+  const tw = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 16)'], { type: 'text/javascript' })));
+  tw.onmessage = hostStep;
+} catch { setInterval(hostStep, 16); }
 </script>
 </body>
 </html>

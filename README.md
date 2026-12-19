@@ -11,12 +11,12 @@ Online multiplayer tag in the browser — no server needed, so it runs on GitHub
 
 Controls: WASD / arrow keys, or on phones drag anywhere on the screen.
 
-Rules: a newly tagged player is frozen for 1.2 s, and can't tag the person who tagged them for 2 s (no tag-backs). IT moves slightly faster.
+Rules: no freeze after a tag — the game never pauses. The new IT just can't tag the person who tagged them for 1.5 s (no instant tag-backs). IT moves slightly faster.
 
 ## How it works
 - Single `index.html`, no build step.
 - Players connect peer-to-peer with WebRTC via [PeerJS](https://peerjs.com). The free PeerJS cloud server is only used to find each other by room code.
-- The room creator's browser is the host: it runs the game and streams positions to everyone else. If the host leaves, the room closes.
+- The room creator's browser is the host: it runs the tag rules and timer and streams positions to everyone (30×/s). Each player moves their own character locally, so your movement has zero lag; opponents are drawn smoothly ~100 ms behind using timestamped updates. If the host leaves, the room closes.
 - Some strict networks (certain corporate / mobile carrier NATs) can block direct WebRTC connections. Adding a TURN server to the `new Peer(...)` config fixes that.
 
 ## Run locally
