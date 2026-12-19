@@ -68,7 +68,7 @@
       <button id="joinBtn" class="secondary">Join</button>
     </div>
     <div class="err" id="menuErr"></div>
-    <div class="warn hidden" id="netWarn">⚠️ Your network seems to block direct game connections (common on school/office Wi-Fi). If joining fails, switch to mobile data or home Wi-Fi.</div>
+    <div class="warn hidden" id="netWarn">Your network blocks direct game connections (common on school/office Wi-Fi), so the game will play through a relay server. It still works, with a little more lag.</div>
   </div>
 </div>
 
@@ -219,6 +219,7 @@ function createRoom(attempt = 0) {
     game.phase = 'lobby';
     setBusy(false);
     history.replaceState(null, '', '?room=' + roomCode);
+    hostStartRelay(roomCode);
     enterLobbyUI(); hostBroadcastLobby();
   });
   peer.on('connection', hostAccept);
@@ -230,35 +231,140 @@ function createRoom(attempt = 0) {
   peer.on('disconnected', () => { if (peer && !peer.destroyed) peer.reconnect(); });
 }
 
+// ---------- relay fallback ----------
+// Direct WebRTC is used when possible (lowest lag). Networks that block UDP (school/office
+// Wi-Fi) can't do that, so players there talk to the host through a free public MQTT
+// broker over secure WebSockets (port 443), which those networks allow.
+const RELAY_URL = 'wss://public.cloud.shiftr.io';
+const RELAY_LOGIN = { username: 'public', password: 'public' };
+const MQTT_LIB = 'https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js';
+const RELAY_HZ = 20;                     // gentler update rate over the relay
+let relay = null, netBlocked = false, joinTimer = null, relayTimer = null;
+const relayConns = new Map();            // host only: clientId -> RelayConn
+const topic = (code, sub) => 'tagarena-v1/' + code + '/' + sub;
+const randId = () => 'r-' + Math.random().toString(36).slice(2, 10);
+
+class RelayConn {                        // same shape as a PeerJS DataConnection
+  constructor(id, pubTopic, wrapFrom) { this.peer = id; this.pub = pubTopic; this.wrap = wrapFrom; this.open = true; this.isRelay = true; this.h = {}; this.lastHeard = now(); }
+  on(ev, fn) { (this.h[ev] ||= []).push(fn); }
+  emit(ev, ...a) { (this.h[ev] || []).forEach(f => f(...a)); }
+  send(m) { if (this.open && relay) relay.publish(this.pub, JSON.stringify(this.wrap ? { f: this.wrap, m } : m)); }
+  close() { if (!this.open) return; this.open = false; this.emit('close'); }
+}
+
+function loadScript(src) {
+  return new Promise((res, rej) => { if (window.mqtt) return res(); const el = document.createElement('script'); el.src = src; el.onload = res; el.onerror = rej; document.head.appendChild(el); });
+}
+async function connectRelay() {
+  if (relay) return relay;
+  await loadScript(MQTT_LIB);
+  return new Promise((res, rej) => {
+    const c = mqtt.connect(RELAY_URL, { ...RELAY_LOGIN, clientId: 'tagarena_' + Math.random().toString(36).slice(2, 12), connectTimeout: 8000, reconnectPeriod: 2000, clean: true });
+    const to = setTimeout(() => { c.end(true); rej(new Error('relay timeout')); }, 10000);
+    c.once('connect', () => { clearTimeout(to); relay = c; res(c); });
+  });
+}
+
+// Host: listen for relay players in this room.
+async function hostStartRelay(code) {
+  try {
+    const c = await connectRelay();
+    if (!isHost || roomCode !== code) return;
+    c.subscribe(topic(code, 'h'));
+    c.on('message', (tp, buf) => {
+      if (!isHost || tp !== topic(code, 'h')) return;
+      let d; try { d = JSON.parse(buf.toString()); } catch { return; }
+      const id = typeof d.f === 'string' ? d.f.slice(0, 64) : '';
+      const m = d.m;
+      if (!id || !m || typeof m !== 'object') return;
+      let conn = relayConns.get(id);
+      if (!conn) {
+        if (m.t !== 'hello') return;
+        conn = new RelayConn(id, topic(code, 'c/' + id));
+        relayConns.set(id, conn);
+        hostAccept(conn);
+      }
+      conn.lastHeard = now();
+      if (m.t === 'bye') { relayConns.delete(id); conn.close(); return; }
+      conn.emit('data', m);
+    });
+  } catch {
+    $('lobbyNote').textContent = 'The relay server is unreachable right now, so only players on networks that allow direct connections can join.';
+    show('lobbyNote', true);
+  }
+}
+
+function wireHostConn(c) {
+  c.on('data', clientOnMessage);
+  c.on('close', () => { if (hostConn === c && game.phase !== 'menu') { leave(); menuError('The host left the room.'); } });
+}
+
 function joinRoom(code) {
   menuError('');
   if (!/^[A-Z0-9]{5}$/.test(code)) { menuError('Enter the 5-character room code.'); return; }
   setBusy(true, 'join');
   const name = myName();
-  roomCode = code;
+  roomCode = code; isHost = false;
+  let usingRelay = false;
+  const fail = msg => { clearTimeout(joinTimer); clearTimeout(relayTimer); leave(); menuError(msg); };
+
+  // Fallback: talk to the host through the relay.
+  const startRelay = async () => {
+    if (usingRelay || hostConn) return;
+    usingRelay = true;
+    const id = myId || randId(); myId = id;
+    try { await connectRelay(); } catch { fail('Could not connect (direct connections are blocked and the relay is unreachable).'); return; }
+    if (roomCode !== code || hostConn) return;
+    relay.subscribe(topic(code, 'c/' + id));
+    const c = new RelayConn(id, topic(code, 'h'), id);
+    relay.on('message', (tp, buf) => {
+      if (tp !== topic(code, 'c/' + id) || hostConn !== c) return;
+      let m; try { m = JSON.parse(buf.toString()); } catch { return; }
+      c.lastHeard = now();
+      c.emit('data', m);
+    });
+    hostConn = c; wireHostConn(c);
+    c.send({ t:'hello', name });
+  };
+
+  // Overall limit: the host must welcome us by then.
+  joinTimer = setTimeout(() => fail('Could not join room ' + code + '. Check the code, or ask the host to create a new room.'), 25000);
+  // Try direct first; switch to the relay if it hasn't opened soon (immediately on blocked networks).
+  relayTimer = setTimeout(startRelay, netBlocked ? 0 : 6000);
+
   peer = new Peer(PEER_OPTS);
-  let opened = false;
-  // A missing room fails fast with 'peer-unavailable'; a room that exists but never opens
-  // a channel means a network in between is blocking the direct connection.
-  const timeout = setTimeout(() => { if (!opened) { const found = !!hostConn; leave(); menuError(found
-    ? 'Found the room but could not connect. One of you is on a network that blocks game connections (school/office Wi-Fi?). Try mobile data or home Wi-Fi.'
-    : 'Could not reach the matchmaking server. Check your internet and try again.'); } }, 18000);
   peer.on('open', id => {
-    myId = id; isHost = false;
-    hostConn = peer.connect(PREFIX + code, { serialization: 'json' });
-    hostConn.on('open', () => { opened = true; clearTimeout(timeout); hostConn.send({ t:'hello', name }); });
-    hostConn.on('data', clientOnMessage);
-    hostConn.on('close', () => { if (game.phase !== 'menu') { leave(); menuError('The host left the room.'); } });
+    if (!myId) myId = id;
+    if (usingRelay) return;
+    const dc = peer.connect(PREFIX + code, { serialization: 'json' });
+    dc.on('open', () => {
+      if (usingRelay || hostConn) { dc.close(); return; }
+      clearTimeout(relayTimer);
+      hostConn = dc; wireHostConn(dc);
+      dc.send({ t:'hello', name });
+    });
   });
   peer.on('error', err => {
     console.warn(err);
-    if (err.type === 'peer-unavailable') { clearTimeout(timeout); leave(); menuError('Room ' + code + ' not found.'); }
-    else if (!opened) { clearTimeout(timeout); leave(); menuError('Connection error: ' + err.type); }
+    if (err.type === 'peer-unavailable' && game.phase === 'menu') fail('Room ' + code + ' not found.');
+    // other errors (e.g. matchmaking server down): the relay fallback keeps trying
   });
 }
 
+function sayBye() {
+  try {
+    if (isHost) broadcast({ t:'hostbye' });
+    else if (hostConn && hostConn.open) hostConn.send({ t:'bye' });
+  } catch {}
+}
+addEventListener('pagehide', sayBye);
+
 function leave() {
+  sayBye();
+  clearTimeout(joinTimer); clearTimeout(relayTimer);
   try { if (peer) peer.destroy(); } catch {}
+  try { if (relay) relay.end(false); } catch {}
+  relay = null; relayConns.clear();
   peer = null; hostConn = null; isHost = false; myId = null;
   conns.clear(); players.clear(); snaps = [];
   game.phase = 'menu';
@@ -277,7 +383,7 @@ async function checkNetwork() {
     await pc.setLocalDescription(await pc.createOffer());
     await new Promise(r => setTimeout(r, 4000));
     pc.close();
-    show('netWarn', !ok);
+    netBlocked = !ok; show('netWarn', !ok);
   } catch {}
 }
 checkNetwork();
@@ -294,15 +400,9 @@ function freeColor() {
 
 // ---------- host networking ----------
 function hostAccept(conn) {
-  setTimeout(() => {
-    if (!conn.open && !conns.has(conn.peer) && isHost) {
-      $('lobbyNote').textContent = 'Someone tried to join but the connection was blocked by a network. If it keeps happening, try mobile data or home Wi-Fi.';
-      show('lobbyNote', true);
-    }
-  }, 16000);
   conn.on('data', msg => hostOnMessage(conn, msg));
-  conn.on('close', () => hostRemove(conn.peer));
-  conn.on('error', () => hostRemove(conn.peer));
+  conn.on('close', () => hostRemove(conn.peer, conn));
+  conn.on('error', () => hostRemove(conn.peer, conn));
 }
 
 function hostOnMessage(conn, msg) {
@@ -335,8 +435,9 @@ function hostOnMessage(conn, msg) {
   }
 }
 
-function hostRemove(id) {
-  if (!conns.has(id)) return;
+function hostRemove(id, conn) {
+  if (!conns.has(id) || conns.get(id) !== conn) return;   // ignore a stale direct attempt if they joined via relay
+  relayConns.delete(id);
   conns.delete(id);
   const p = players.get(id);
   players.delete(id);
@@ -436,7 +537,8 @@ function hostEndRound() {
 function clientOnMessage(msg) {
   if (!msg || typeof msg !== 'object') return;
   switch (msg.t) {
-    case 'welcome': myId = msg.id; break;
+    case 'welcome': myId = msg.id; clearTimeout(joinTimer); clearTimeout(relayTimer); break;
+    case 'hostbye': leave(); menuError('The host left the room.'); break;
     case 'error': leave(); menuError(msg.msg); break;
     case 'lobby': applyLobby(msg); if (game.phase === 'menu' || (msg.phase === 'lobby' && game.phase !== 'lobby')) { game.phase = 'lobby'; enterLobbyUI(); } break;
     case 'lobbyback': game.phase = 'lobby'; enterLobbyUI(); break;
@@ -504,13 +606,13 @@ function clientTick(dt) {
     collide(q, MAPS[game.map]);
     me.px = q.x; me.py = q.y;
   }
-  if (hostConn && hostConn.open && me && me.playing && t - lastPosSent >= 1 / SEND_HZ - 0.002) {
+  if (hostConn && hostConn.open && me && me.playing && t - lastPosSent >= 1 / (hostConn.isRelay ? RELAY_HZ : SEND_HZ) - 0.002) {
     hostConn.send({ t:'p', s: ++posSeq, r: game.round, x: Math.round(me.px * 10) / 10, y: Math.round(me.py * 10) / 10 });
     lastPosSent = t;
   }
   // draw opponents INTERP seconds in the past (host clock), interpolating between snapshots
   if (clockOffset === null || !snaps.length) return;
-  const rt = t - clockOffset - INTERP;
+  const rt = t - clockOffset - (hostConn && hostConn.isRelay ? 0.16 : INTERP);   // relay has more jitter
   let a = null, b = null;
   for (let i = snaps.length - 1; i >= 0; i--) { if (snaps[i].ts <= rt) { a = snaps[i]; b = snaps[i + 1] || null; break; } }
   const n = snaps.length;
@@ -533,7 +635,12 @@ function clientTick(dt) {
     p.rx += (x - p.rx) * e; p.ry += (y - p.ry) * e;
   }
 }
-setInterval(() => { if (!isHost && hostConn && hostConn.open) hostConn.send({ t:'ping', c: now() }); }, 2000);
+setInterval(() => {
+  if (!isHost && hostConn && hostConn.open) hostConn.send({ t:'ping', c: now() });
+  // relay has no disconnect events: time out silent peers
+  if (isHost) for (const c of [...relayConns.values()]) if (now() - c.lastHeard > 10) { relayConns.delete(c.peer); c.close(); }
+  if (!isHost && hostConn && hostConn.isRelay && game.phase !== 'menu' && now() - hostConn.lastHeard > 10) { leave(); menuError('Lost connection to the host.'); }
+}, 2000);
 
 // ---------- shared game logic ----------
 function collide(p, map) {
@@ -596,7 +703,7 @@ function enterGameUI() {
   updateRoomTag();
 }
 function updateRoomTag() {
-  $('roomtag').textContent = 'Room ' + roomCode + ' · ' + MAPS[game.map].name + (isHost ? ' · you host' : pingMs !== null ? ' · ping ' + pingMs + ' ms' : '');
+  $('roomtag').textContent = 'Room ' + roomCode + ' · ' + MAPS[game.map].name + (isHost ? ' · you host' + (relayConns.size ? ' · ' + relayConns.size + ' via relay' : '') : (pingMs !== null ? ' · ping ' + pingMs + ' ms' : '') + (hostConn && hostConn.isRelay ? ' · relay' : ''));
 }
 function renderLobby(hostId) {
   const list = [...players.values()];
@@ -725,7 +832,7 @@ function hostStep() {
   if (!isHost || game.phase !== 'playing') { lastSim = t; return; }
   const dt = Math.min(0.1, t - lastSim); lastSim = t;
   hostSimulate(dt);
-  if (game.phase === 'playing' && t - lastBroadcast >= 1 / SEND_HZ - 0.002) { hostSendState(); lastBroadcast = t; }
+  if (game.phase === 'playing' && t - lastBroadcast >= 1 / (relayConns.size ? RELAY_HZ : SEND_HZ) - 0.002) { hostSendState(); lastBroadcast = t; }
 }
 try {
   const tw = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 16)'], { type: 'text/javascript' })));
